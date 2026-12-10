@@ -90,6 +90,28 @@ block, with these keys:
 
 SCORE_OF = {"correct": 1.0, "minor_gaps": 0.75, "major_gap": 0.25, "wrong": 0.0}
 
+# predecessor -> successor pairs for the generation comparison in the report
+GENERATION_PAIRS = [("claude-haiku-4-5", "claude-haiku-5-5"), ("claude-sonnet-5", "claude-sonnet-5-5"),
+                    ("claude-opus-5", "claude-opus-5-5"), ("claude-opus-5-5", "claude-fable-5-2")]
+BOOTSTRAP_B = 10_000
+BOOTSTRAP_SEED = 20261210
+
+
+def bootstrap_ci(values: list[float], rng, b: int = BOOTSTRAP_B) -> tuple[float, float]:
+    """95% percentile bootstrap interval of the mean, resampling items."""
+    n = len(values)
+    means = sorted(sum(values[rng.randrange(n)] for _ in range(n)) / n for _ in range(b))
+    return means[int(0.025 * b)], means[int(0.975 * b) - 1]
+
+
+def paired_bootstrap_ci(a: list[float], b: list[float], rng,
+                        nb: int = BOOTSTRAP_B) -> tuple[float, float]:
+    """95% bootstrap interval of mean(b) - mean(a) over the same items."""
+    n = len(a)
+    diffs = sorted(sum(b[i] - a[i] for i in (rng.randrange(n) for _ in range(n))) / n
+                   for _ in range(nb))
+    return diffs[int(0.025 * nb)], diffs[int(0.975 * nb) - 1]
+
 
 def load_jsonl(path: Path) -> list[dict]:
     if not path.exists():
@@ -314,21 +336,50 @@ def report() -> str:
         verdicts[k].append(j["verdict"])
 
     models = sorted({k[1] for k in per_proof})
+    rng = random.Random(BOOTSTRAP_SEED)
+    # one score per (item, model): mean over samples and judge repeats
+    item_score: dict[str, dict[str, float]] = defaultdict(dict)
+    for k, scores in per_proof.items():
+        item_score[k[1]].setdefault(k[0], [])
+        item_score[k[1]][k[0]] = item_score[k[1]][k[0]] + [sum(scores) / len(scores)] \
+            if isinstance(item_score[k[1]][k[0]], list) else [sum(scores) / len(scores)]
+    item_score = {m: {i: sum(v) / len(v) for i, v in d.items()} for m, d in item_score.items()}
+
     lines = ["# Proof benchmark (private items)", "",
              f"{len(items)} items from peer-reviewed papers; proofs graded blind against the "
              "published key steps. Score per proof: correct 1, minor gaps 0.75, major gap "
-             "0.25, wrong 0, averaged over judge repeats.", "",
-             "| Model | Proofs | Mean score | Fully correct | Unfinished | Solve cost | "
+             "0.25, wrong 0, averaged over judge repeats. The 95% interval is a percentile "
+             f"bootstrap over items ({BOOTSTRAP_B:,} resamples).", "",
+             "| Model | Proofs | Mean score | 95% CI | Fully correct | Unfinished | Solve cost | "
              "Cost per proof |",
-             "|---|---|---|---|---|---|---|"]
+             "|---|---|---|---|---|---|---|---|"]
     for m in models:
         ks = [k for k in per_proof if k[1] == m]
         mean = sum(sum(per_proof[k]) / len(per_proof[k]) for k in ks) / len(ks)
+        lo, hi = bootstrap_ci(list(item_score[m].values()), rng)
         full = sum(all(v == "correct" for v in verdicts[k]) for k in ks)
         unfinished = sum(verdicts[k] == ["no_proof"] for k in ks)
         cost = sum(sols[k].get("cost_usd") or 0 for k in ks if k in sols)
-        lines.append(f"| {m} | {len(ks)} | {mean:.2f} | {full}/{len(ks)} | {unfinished} | "
-                     f"${cost:.2f} | ${cost / len(ks):.3f} |")
+        lines.append(f"| {m} | {len(ks)} | {mean:.2f} | {lo:.2f} to {hi:.2f} | {full}/{len(ks)} | "
+                     f"{unfinished} | ${cost:.2f} | ${cost / len(ks):.3f} |")
+
+    # generation comparison: paired difference on the same items
+    pair_rows = []
+    for a, b in GENERATION_PAIRS:
+        if a in item_score and b in item_score:
+            shared = sorted(set(item_score[a]) & set(item_score[b]))
+            if shared:
+                xa = [item_score[a][i] for i in shared]
+                xb = [item_score[b][i] for i in shared]
+                d = sum(xb) / len(xb) - sum(xa) / len(xa)
+                lo, hi = paired_bootstrap_ci(xa, xb, rng)
+                pair_rows.append(f"| {a} | {b} | {len(shared)} | {d:+.2f} | {lo:+.2f} to {hi:+.2f} | "
+                                 f"{'yes' if lo > 0 or hi < 0 else 'no'} |")
+    if pair_rows:
+        lines += ["", "Generation comparison, successor minus predecessor on the same items "
+                      "(paired bootstrap):", "",
+                  "| Predecessor | Successor | Items | Mean score difference | 95% CI | Separated? |",
+                  "|---|---|---|---|---|---|"] + pair_rows
 
     # judge self-consistency: proofs whose repeats disagree on the verdict
     multi = [v for v in verdicts.values() if len(v) > 1]

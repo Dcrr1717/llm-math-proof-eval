@@ -45,6 +45,7 @@ python run_eval.py --limit 5                                   # smoke test, def
 python run_eval.py                                             # all 20 problems
 python run_eval.py --models claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5
 python run_eval.py --effort max --concurrency 8
+python run_eval.py --models claude-opus-5,claude-sonnet-5,claude-haiku-4-5   # previous generation
 ```
 
 If `ANTHROPIC_API_KEY` is not set, `run_eval.py` prints instructions and exits
@@ -169,12 +170,78 @@ python proof_bench.py solve --models claude-opus-5-5,claude-sonnet-5-5,claude-ha
 python proof_bench.py judge --judge claude-opus-5-5 --repeats 2
 python proof_bench.py judge --judge claude-sonnet-5-5 --repeats 1   # second judge
 python proof_bench.py report
+
+# previous generation, same prompts and 64k cap (December 2026)
+python proof_bench.py solve --models claude-opus-5,claude-sonnet-5,claude-haiku-4-5 --max-cost 40
+python proof_bench.py judge --judge claude-opus-5-5 --repeats 1
+python proof_bench.py judge --judge claude-sonnet-5-5 --repeats 1
+
+# solve again, under a larger cap, only the answers that were truncated at 64k;
+# they are reported in their own section, so the main tables stay comparable
+python proof_bench.py solve --models claude-opus-5-5 --max-tokens 128000 --retry-truncated
 ```
 
 The report scores with the judge that has the most judgments (Opus); any other
 judge is reported separately as an agreement check, proof by proof, in a
 "Second judge" section and in `results/proof_bench_report_second_judge.jsonl`
-(ids and verdicts only).
+(ids and verdicts only). Each model's mean score carries a 95% bootstrap interval
+over items, and predecessor/successor pairs get a paired bootstrap of the difference.
+
+Request parameters follow the model generation (`thinking_kwargs` in `run_eval.py`):
+Claude 4.6 and later get adaptive thinking plus `output_config.effort`; the Claude 4.5
+models reject both and get `{type: enabled, budget_tokens: max_tokens - 4000}`, so for
+them "effort high" means a 60k thinking budget. Transient API errors are retried with
+backoff; every solution and judgment records its output cap and the time of the call.
+
+## Generation comparison (Nov vs Dec 2026)
+
+On 10 Dec 2026 the direct predecessors of the November models solved the same 22
+items with the same prompt, the same 64k output cap and the same two blind judges
+(`claude-opus-5-5`, one repeat; `claude-sonnet-5-5`, one repeat). Scores are the
+primary judge's; a truncated answer scores 0.
+
+| Model | Mean score | 95% CI (bootstrap over items) | Fully correct | Truncated at 64k | Mean output tokens | Solve cost | Cost per proof |
+|---|---|---|---|---|---|---|---|
+| `claude-haiku-4-5` (Dec) | 0.07 | 0.02 to 0.11 | 0/22 | 1 | 40,100 | $4.42 | $0.201 |
+| `claude-haiku-5-5` (Nov) | 0.59 | 0.36 to 0.77 | 13/22 | 9 | 47,000 | $0.52 | $0.024 |
+| `claude-sonnet-5` (Dec) | 0.27 | 0.09 to 0.45 | 6/22 | 16 | 59,900 | $13.20 | $0.600 |
+| `claude-sonnet-5-5` (Nov) | 0.86 | 0.73 to 1.00 | 19/22 | 3 | 18,500 | $4.08 | $0.185 |
+| `claude-opus-5` (Dec) | 0.68 | 0.50 to 0.86 | 15/22 | 7 | 39,700 | $21.91 | $0.996 |
+| `claude-opus-5-5` (Nov) | 0.95 | 0.86 to 1.00 | 21/22 | 1 | 14,500 | $6.49 | $0.295 |
+
+Paired difference on the same items (successor minus predecessor, paired bootstrap):
+Haiku +0.52 (95% CI +0.32 to +0.73), Sonnet +0.59 (+0.36 to +0.77), Opus +0.27
+(+0.09 to +0.45). All three pairs are separated.
+
+What separates the generations here, and what does not:
+
+- **Every tier improved, and for two different reasons.** Opus 5 and Sonnet 5 lose
+  points mostly by not finishing: 7/22 and 16/22 answers hit the 64k cap, against
+  1/22 and 3/22 for their successors, and every proof they did finish was graded
+  `correct` by both judges. The 5.5 models write the same proofs in a third to a
+  quarter of the tokens. Haiku 4.5 is the opposite case: it finishes 21/22, spending
+  about 40k tokens of thinking per item, but the visible proofs are 2 to 4 thousand
+  characters of hand-waving, and both judges reject all of them (15 `wrong`, 6
+  `major_gap` for Opus; Sonnet is stricter on three of them). Haiku 5.5 finished
+  fewer proofs, but all 13 it finished were correct.
+- **The judges still agree.** Same verdict on 92/95 proofs (97%); the three
+  disagreements are `major_gap` vs `wrong` on Haiku 4.5 proofs, which does not change
+  any ranking. Verdicts on finished 5.x proofs are `correct` without exception, so,
+  as in November, the judges have not yet been tested on a borderline 5.x proof. The
+  planted-error check was repeated on 10 Dec with the same outcome as in November:
+  the half-deleted proof gets `major_gap`, the circular proof `wrong`, and the
+  proof with a wrong inequality in a side case still passes as `minor_gaps`, so a
+  single wrong numeric step in an otherwise sound proof can escape this judge.
+- **What this run cannot say.** With 22 items a difference under about 0.2 is not
+  resolvable; the Opus pair is separated only because the predecessor truncates. The
+  judges were run once each in December (twice for Opus in November); the November
+  repeats agreed 53/53, so a second repeat was dropped to stay within budget. A
+  follow-up with a 128k cap (`--retry-truncated`) would show how much of the Sonnet 5
+  and Opus 5 gap is finishing rather than reasoning; it was not run for budget
+  reasons. `claude-fable-5-2` was not run on this benchmark either.
+
+The December solve runs cost $39.53 and the two judges $4.07 (list prices from the
+API-reported usage). Items, proofs and judgments stay in `private/`.
 
 ## Formal verification (Lean 4)
 
