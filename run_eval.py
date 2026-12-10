@@ -24,6 +24,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sys
 import time
 from collections import defaultdict
@@ -64,23 +65,52 @@ class Price:
 # First-party Claude API list prices (USD / 1M tokens). Thinking tokens are
 # billed as output tokens and are included in usage.output_tokens.
 # Update this table if prices change; unknown models are reported with cost = None.
+# Verified 2026-12-10 against https://platform.claude.com/docs/en/about-claude/pricing
 PRICING: dict[str, Price] = {
+    "claude-fable-5-2": Price(8.00, 40.00),
     "claude-fable-5-1": Price(10.00, 50.00),
     "claude-opus-5-5": Price(4.00, 20.00),
     "claude-opus-5": Price(5.00, 25.00),
     "claude-opus-4-8": Price(5.00, 25.00),
     "claude-sonnet-5-5": Price(2.00, 10.00),
     "claude-sonnet-5": Price(2.00, 10.00),
+    "claude-sonnet-4-6": Price(3.00, 15.00),
     "claude-haiku-5-5": Price(0.10, 0.50, long_threshold=100_000, long_input=0.50, long_output=2.50),
+    "claude-haiku-4-5": Price(1.00, 5.00),
 }
 
 # Models that accept server-side refusal fallbacks (`fallbacks: "default"`).
-FALLBACK_MODELS = {"claude-fable-5-1", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5"}
+FALLBACK_MODELS = {"claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5",
+                   "claude-sonnet-5-5"}
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
+
+# Claude 4.5 models predate adaptive thinking: they take a fixed budget (which must stay
+# below max_tokens) and reject `output_config.effort`.
+BUDGET_THINKING_MODELS = {"claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-5"}
+BUDGET_RESERVE = 4_000
+
+
+def _base_model(model: str) -> str:
+    """Strip a snapshot date suffix: claude-haiku-4-5-20251001 -> claude-haiku-4-5.
+    The API reports the dated id in `message.model` for pre-4.6 models."""
+    return re.sub(r"-\d{8}$", "", model)
+
+
+def thinking_kwargs(model: str, effort: str, max_tokens: int) -> dict:
+    """Request parameters that turn thinking on for `model` at the given effort.
+
+    Claude 4.6 and later take adaptive thinking plus `output_config.effort`; the
+    Claude 4.5 models take `{type: enabled, budget_tokens}` and no effort parameter,
+    so their "effort" is the budget: max_tokens minus a reserve for the answer.
+    """
+    if _base_model(model) in BUDGET_THINKING_MODELS:
+        budget = max(1_024, max_tokens - BUDGET_RESERVE)
+        return {"thinking": {"type": "enabled", "budget_tokens": budget}}
+    return {"thinking": {"type": "adaptive"}, "output_config": {"effort": effort}}
 
 
 def cost_usd(model: str, input_tokens: int, output_tokens: int) -> float | None:
-    price = PRICING.get(model)
+    price = PRICING.get(model) or PRICING.get(_base_model(model))
     if price is None:
         return None
     in_rate, out_rate = price.input, price.output
@@ -128,9 +158,8 @@ async def solve_one(client, problem: dict, model: str, effort: str, max_tokens: 
         model=model,
         max_tokens=max_tokens,
         system=SYSTEM_PROMPT,
-        thinking={"type": "adaptive"},
-        output_config={"effort": effort},
         messages=[{"role": "user", "content": problem["statement"]}],
+        **thinking_kwargs(model, effort, max_tokens),
     )
     if model in FALLBACK_MODELS:
         kwargs.update(betas=[FALLBACK_BETA], fallbacks="default")

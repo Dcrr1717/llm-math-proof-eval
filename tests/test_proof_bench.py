@@ -75,3 +75,45 @@ def test_report_second_judge_section(tmp_path, monkeypatch):
     assert "| m | 1.00 (n=2) | 0.62 (n=2) |" in out
     rows = pb.load_jsonl(tmp_path / "report_second_judge.jsonl")
     assert [r["agree"] for r in rows] == [True, False]
+
+
+def test_report_larger_cap_section(tmp_path, monkeypatch):
+    monkeypatch.setattr(pb, "ITEMS", tmp_path / "items.jsonl")
+    monkeypatch.setattr(pb, "SOLUTIONS", tmp_path / "solutions.jsonl")
+    monkeypatch.setattr(pb, "JUDGMENTS", tmp_path / "judgments.jsonl")
+    monkeypatch.setattr(pb, "REPORT", tmp_path / "report.md")
+    pb.append_jsonl(pb.ITEMS, {"id": "a", "source": {"arxiv_v1": "2025-09-01"},
+                               "statement": "s", "checkpoints": []})
+    # November-style row: no max_tokens field, truncated at the default cap
+    pb.append_jsonl(pb.SOLUTIONS, {"id": "a", "model": "m", "sample": 0,
+                                   "status": "truncated", "cost_usd": 1.0})
+    # re-solved under a larger cap, finished and judged correct
+    pb.append_jsonl(pb.SOLUTIONS, {"id": "a", "model": "m", "sample": 0, "status": "ok",
+                                   "cost_usd": 2.0, "text": "p", "max_tokens": 128000,
+                                   "output_tokens": 90000})
+    pb.append_jsonl(pb.JUDGMENTS, {"id": "a", "model": "m", "sample": 0, "judge": "j",
+                                   "repeat": 0, "verdict": "correct",
+                                   "solver_max_tokens": 128000})
+    out = pb.report()
+    # the main table still counts the truncated answer at the default cap
+    assert "| m | 1 | 0.00 | 0/1 | 1 | $1.00 | $1.000 |" in out
+    assert "## Larger output cap for truncated answers" in out
+    assert "| a | m | 128k | ok | 90,000 | correct | - | $2.00 |" in out
+
+
+def test_cap_of_defaults_to_november_cap():
+    assert pb.cap_of({}) == pb.DEFAULT_CAP == 64000
+    assert pb.cap_of({"max_tokens": 128000}) == 128000
+    assert pb.cap_of({"solver_max_tokens": 128000}) == 128000
+
+
+def test_thinking_kwargs_by_generation():
+    import run_eval
+    k = run_eval.thinking_kwargs("claude-opus-5-5", "high", 64000)
+    assert k == {"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}}
+    k = run_eval.thinking_kwargs("claude-haiku-4-5", "high", 64000)
+    assert k == {"thinking": {"type": "enabled", "budget_tokens": 60000}}
+    assert "output_config" not in k
+    # the API reports the dated id for 4.5 models; pricing must still resolve
+    assert run_eval.cost_usd("claude-haiku-4-5-20251001", 1_000_000, 0) == 1.0
+    assert run_eval.cost_usd("claude-fable-5-2", 0, 1_000_000) == 40.0

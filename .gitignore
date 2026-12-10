@@ -19,3 +19,6 @@ private/
 
 # lean / lake
 lean/.lake/
+
+# run logs
+results/logs/
