@@ -27,13 +27,16 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import random
 import re
 import sys
 import time
 from collections import defaultdict
 from pathlib import Path
 
-from run_eval import FALLBACK_BETA, FALLBACK_MODELS, _load_dotenv, cost_usd
+from datetime import datetime, timezone
+
+from run_eval import FALLBACK_BETA, FALLBACK_MODELS, _load_dotenv, cost_usd, thinking_kwargs
 
 ROOT = Path(__file__).resolve().parent
 PRIVATE = ROOT / "private"
@@ -41,6 +44,11 @@ ITEMS = PRIVATE / "items.jsonl"
 SOLUTIONS = PRIVATE / "solutions.jsonl"
 JUDGMENTS = PRIVATE / "judgments.jsonl"
 REPORT = ROOT / "results" / "proof_bench_report.md"
+# output cap of the November 2026 runs; rows that predate the `max_tokens` field used it
+DEFAULT_CAP = 64_000
+# transient API failures retried with backoff (on top of the SDK's own retries)
+RETRY_STATUSES = {408, 409, 429, 500, 502, 503, 504, 529}
+MAX_ATTEMPTS = 6
 
 SOLVER_PROMPT = """You are a research mathematician. Prove the statement below.
 
@@ -82,6 +90,28 @@ block, with these keys:
 
 SCORE_OF = {"correct": 1.0, "minor_gaps": 0.75, "major_gap": 0.25, "wrong": 0.0}
 
+# predecessor -> successor pairs for the generation comparison in the report
+GENERATION_PAIRS = [("claude-haiku-4-5", "claude-haiku-5-5"), ("claude-sonnet-5", "claude-sonnet-5-5"),
+                    ("claude-opus-5", "claude-opus-5-5"), ("claude-opus-5-5", "claude-fable-5-2")]
+BOOTSTRAP_B = 10_000
+BOOTSTRAP_SEED = 20261210
+
+
+def bootstrap_ci(values: list[float], rng, b: int = BOOTSTRAP_B) -> tuple[float, float]:
+    """95% percentile bootstrap interval of the mean, resampling items."""
+    n = len(values)
+    means = sorted(sum(values[rng.randrange(n)] for _ in range(n)) / n for _ in range(b))
+    return means[int(0.025 * b)], means[int(0.975 * b) - 1]
+
+
+def paired_bootstrap_ci(a: list[float], b: list[float], rng,
+                        nb: int = BOOTSTRAP_B) -> tuple[float, float]:
+    """95% bootstrap interval of mean(b) - mean(a) over the same items."""
+    n = len(a)
+    diffs = sorted(sum(b[i] - a[i] for i in (rng.randrange(n) for _ in range(n))) / n
+                   for _ in range(nb))
+    return diffs[int(0.025 * nb)], diffs[int(0.975 * nb) - 1]
+
 
 def load_jsonl(path: Path) -> list[dict]:
     if not path.exists():
@@ -112,19 +142,28 @@ async def call(client, model: str, system: str, user: str, effort: str,
         model=model,
         max_tokens=max_tokens,
         system=system,
-        thinking={"type": "adaptive"},
-        output_config={"effort": effort},
         messages=[{"role": "user", "content": user}],
+        **thinking_kwargs(model, effort, max_tokens),
     )
     if model in FALLBACK_MODELS:
         kwargs.update(betas=[FALLBACK_BETA], fallbacks="default")
+    ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
     async with sem:
         start = time.perf_counter()
-        try:
-            async with client.beta.messages.stream(**kwargs) as stream:
-                message = await stream.get_final_message()
-        except anthropic.APIError as e:
-            return {"status": "error", "error": f"{type(e).__name__}: {e}"}
+        for attempt in range(MAX_ATTEMPTS):
+            try:
+                async with client.beta.messages.stream(**kwargs) as stream:
+                    message = await stream.get_final_message()
+                break
+            except anthropic.APIError as e:
+                transient = isinstance(e, anthropic.APIConnectionError) or \
+                    getattr(e, "status_code", None) in RETRY_STATUSES
+                if attempt == MAX_ATTEMPTS - 1 or not transient:
+                    return {"status": "error", "error": f"{type(e).__name__}: {e}",
+                            "max_tokens": max_tokens, "ts": ts}
+                wait = min(120.0, 5.0 * 2 ** attempt) + random.uniform(0, 2)
+                print(f"  [retry] {model}: {type(e).__name__}; waiting {wait:.0f}s")
+                await asyncio.sleep(wait)
         latency = time.perf_counter() - start
     served = message.model or model
     u = message.usage
@@ -137,7 +176,15 @@ async def call(client, model: str, system: str, user: str, effort: str,
         "output_tokens": u.output_tokens,
         "cost_usd": cost_usd(served, u.input_tokens, u.output_tokens),
         "latency_s": round(latency, 2),
+        "max_tokens": max_tokens,
+        "ts": ts,
     }
+
+
+def cap_of(row: dict) -> int:
+    """Output cap a solution or judgment was produced under (rows written before
+    December 2026 did not record it and used DEFAULT_CAP)."""
+    return int(row.get("max_tokens") or row.get("solver_max_tokens") or DEFAULT_CAP)
 
 
 # --------------------------------------------------------------------------
@@ -145,16 +192,33 @@ async def call(client, model: str, system: str, user: str, effort: str,
 # --------------------------------------------------------------------------
 
 async def solve(models: list[str], samples: int, effort: str, max_tokens: int,
-                concurrency: int, max_cost: float) -> None:
+                concurrency: int, max_cost: float, retry_truncated: bool = False) -> None:
     from anthropic import AsyncAnthropic
 
     items = load_jsonl(ITEMS)
-    # truncations and refusals are final outcomes; only API errors are retried
-    done = {(s["id"], s["model"], s["sample"]) for s in load_jsonl(SOLUTIONS)
-            if s["status"] != "error"}
-    todo = [(it, m, k) for it in items for m in models for k in range(samples)
-            if (it["id"], m, k) not in done]
-    print(f"[solve] items={len(items)} models={models} samples={samples} calls={len(todo)}")
+    # truncations and refusals are final outcomes; only API errors are retried.
+    # With --retry-truncated, an answer truncated under a smaller cap is solved again
+    # under the current (larger) cap; both rows are kept and the report shows the
+    # larger-cap rows in their own section, so earlier results stay comparable.
+    done = set()
+    for s in load_jsonl(SOLUTIONS):
+        if s["status"] == "error":
+            continue
+        if retry_truncated and s["status"] == "truncated" and cap_of(s) < max_tokens:
+            continue
+        if cap_of(s) == max_tokens or not retry_truncated:
+            done.add((s["id"], s["model"], s["sample"]))
+    if retry_truncated:
+        # only the items that were truncated are re-solved, not the whole set
+        truncated = {(s["id"], s["model"], s["sample"]) for s in load_jsonl(SOLUTIONS)
+                     if s["status"] == "truncated" and cap_of(s) < max_tokens}
+        todo = [(it, m, k) for it in items for m in models for k in range(samples)
+                if (it["id"], m, k) in truncated and (it["id"], m, k) not in done]
+    else:
+        todo = [(it, m, k) for it in items for m in models for k in range(samples)
+                if (it["id"], m, k) not in done]
+    print(f"[solve] items={len(items)} models={models} samples={samples} "
+          f"max_tokens={max_tokens} calls={len(todo)}")
     sem = asyncio.Semaphore(concurrency)
     spent = 0.0
     async with AsyncAnthropic() as client:
@@ -200,10 +264,10 @@ async def judge(judge_model: str, repeats: int, effort: str, max_tokens: int,
     items = {it["id"]: it for it in load_jsonl(ITEMS)}
     sols = [s for s in load_jsonl(SOLUTIONS) if s["status"] == "ok"
             and (ids is None or s["id"] in ids)]
-    done = {(j["id"], j["model"], j["sample"], j["judge"], j["repeat"])
+    done = {(j["id"], j["model"], j["sample"], cap_of(j), j["judge"], j["repeat"])
             for j in load_jsonl(JUDGMENTS) if j.get("verdict")}
     todo = [(s, r) for s in sols for r in range(repeats)
-            if (s["id"], s["model"], s["sample"], judge_model, r) not in done]
+            if (s["id"], s["model"], s["sample"], cap_of(s), judge_model, r) not in done]
     print(f"[judge] judge={judge_model} proofs={len(sols)} repeats={repeats} calls={len(todo)}")
     sem = asyncio.Semaphore(concurrency)
     spent = 0.0
@@ -213,10 +277,12 @@ async def judge(judge_model: str, repeats: int, effort: str, max_tokens: int,
                              judge_text(items[s["id"]], s["text"]), effort, max_tokens, sem)
             j = parse_judgment(res.get("text", "")) if res["status"] == "ok" else None
             return {"id": s["id"], "model": s["model"], "sample": s["sample"],
+                    "solver_max_tokens": cap_of(s),
                     "judge": judge_model, "repeat": r,
                     "verdict": j and j["verdict"], "score": j and j.get("score"),
                     "judgment": j, "judge_text": res.get("text"),
-                    "cost_usd": res.get("cost_usd"), "status": res["status"]}
+                    "cost_usd": res.get("cost_usd"), "status": res["status"],
+                    "ts": res.get("ts")}
 
         for fut in asyncio.as_completed([one(*t) for t in todo]):
             row = await fut
@@ -235,16 +301,25 @@ async def judge(judge_model: str, repeats: int, effort: str, max_tokens: int,
 
 def report() -> str:
     items = {it["id"]: it for it in load_jsonl(ITEMS)}
+    all_sols = [s for s in load_jsonl(SOLUTIONS) if s["status"] != "error"]
+    all_js_any = [j for j in load_jsonl(JUDGMENTS) if j.get("verdict")]
+    # the main tables use the default cap; answers re-solved under a larger cap
+    # (--retry-truncated) are reported separately below
     sols = {(s["id"], s["model"], s["sample"]): s
-            for s in load_jsonl(SOLUTIONS) if s["status"] != "error"}
-    all_js = [j for j in load_jsonl(JUDGMENTS) if j.get("verdict")]
+            for s in all_sols if cap_of(s) == DEFAULT_CAP}
+    all_js = [j for j in all_js_any if cap_of(j) == DEFAULT_CAP]
+    retried = [s for s in all_sols if cap_of(s) != DEFAULT_CAP]
 
     # the primary judge is the one with the most judgments; any other judge is
     # reported separately, as an agreement check, and does not enter the scores
     by_judge: dict[str, list[dict]] = defaultdict(list)
     for j in all_js:
         by_judge[j["judge"]].append(j)
-    primary = max(by_judge, key=lambda g: len(by_judge[g])) if by_judge else None
+    # the primary judge is chosen over every judgment, whatever the solver's cap
+    counts: dict[str, int] = defaultdict(int)
+    for j in all_js_any:
+        counts[j["judge"]] += 1
+    primary = max(counts, key=lambda g: counts[g]) if counts else None
     js = by_judge.get(primary, [])
 
     # one score per proof: the mean over judge repeats; a truncated or refused
@@ -261,21 +336,50 @@ def report() -> str:
         verdicts[k].append(j["verdict"])
 
     models = sorted({k[1] for k in per_proof})
+    rng = random.Random(BOOTSTRAP_SEED)
+    # one score per (item, model): mean over samples and judge repeats
+    item_score: dict[str, dict[str, float]] = defaultdict(dict)
+    for k, scores in per_proof.items():
+        item_score[k[1]].setdefault(k[0], [])
+        item_score[k[1]][k[0]] = item_score[k[1]][k[0]] + [sum(scores) / len(scores)] \
+            if isinstance(item_score[k[1]][k[0]], list) else [sum(scores) / len(scores)]
+    item_score = {m: {i: sum(v) / len(v) for i, v in d.items()} for m, d in item_score.items()}
+
     lines = ["# Proof benchmark (private items)", "",
              f"{len(items)} items from peer-reviewed papers; proofs graded blind against the "
              "published key steps. Score per proof: correct 1, minor gaps 0.75, major gap "
-             "0.25, wrong 0, averaged over judge repeats.", "",
-             "| Model | Proofs | Mean score | Fully correct | Unfinished | Solve cost | "
+             "0.25, wrong 0, averaged over judge repeats. The 95% interval is a percentile "
+             f"bootstrap over items ({BOOTSTRAP_B:,} resamples).", "",
+             "| Model | Proofs | Mean score | 95% CI | Fully correct | Unfinished | Solve cost | "
              "Cost per proof |",
-             "|---|---|---|---|---|---|---|"]
+             "|---|---|---|---|---|---|---|---|"]
     for m in models:
         ks = [k for k in per_proof if k[1] == m]
         mean = sum(sum(per_proof[k]) / len(per_proof[k]) for k in ks) / len(ks)
+        lo, hi = bootstrap_ci(list(item_score[m].values()), rng)
         full = sum(all(v == "correct" for v in verdicts[k]) for k in ks)
         unfinished = sum(verdicts[k] == ["no_proof"] for k in ks)
         cost = sum(sols[k].get("cost_usd") or 0 for k in ks if k in sols)
-        lines.append(f"| {m} | {len(ks)} | {mean:.2f} | {full}/{len(ks)} | {unfinished} | "
-                     f"${cost:.2f} | ${cost / len(ks):.3f} |")
+        lines.append(f"| {m} | {len(ks)} | {mean:.2f} | {lo:.2f} to {hi:.2f} | {full}/{len(ks)} | "
+                     f"{unfinished} | ${cost:.2f} | ${cost / len(ks):.3f} |")
+
+    # generation comparison: paired difference on the same items
+    pair_rows = []
+    for a, b in GENERATION_PAIRS:
+        if a in item_score and b in item_score:
+            shared = sorted(set(item_score[a]) & set(item_score[b]))
+            if shared:
+                xa = [item_score[a][i] for i in shared]
+                xb = [item_score[b][i] for i in shared]
+                d = sum(xb) / len(xb) - sum(xa) / len(xa)
+                lo, hi = paired_bootstrap_ci(xa, xb, rng)
+                pair_rows.append(f"| {a} | {b} | {len(shared)} | {d:+.2f} | {lo:+.2f} to {hi:+.2f} | "
+                                 f"{'yes' if lo > 0 or hi < 0 else 'no'} |")
+    if pair_rows:
+        lines += ["", "Generation comparison, successor minus predecessor on the same items "
+                      "(paired bootstrap):", "",
+                  "| Predecessor | Successor | Items | Mean score difference | 95% CI | Separated? |",
+                  "|---|---|---|---|---|---|"] + pair_rows
 
     # judge self-consistency: proofs whose repeats disagree on the verdict
     multi = [v for v in verdicts.values() if len(v) > 1]
@@ -355,6 +459,26 @@ def report() -> str:
                 f.write(json.dumps(r) + "\n")
         lines += ["", f"Per-proof verdicts of both judges: `{out.name}`."]
 
+    # answers truncated at the default cap and solved again under a larger one
+    if retried:
+        lines += ["", "## Larger output cap for truncated answers", "",
+                  f"Answers that hit the {DEFAULT_CAP // 1000}k-token cap were solved again "
+                  "with a larger `max_tokens` (same prompt, same effort). They do not enter the "
+                  "tables above.", "",
+                  "| Item | Model | Cap | Status | Output tokens | Verdict (primary judge) | "
+                  "Verdict (second judge) | Cost |", "|---|---|---|---|---|---|---|---|"]
+        for s in sorted(retried, key=lambda s: (s["model"], cap_of(s), s["id"])):
+            k = (s["id"], s["model"], s["sample"], cap_of(s))
+            vs = defaultdict(list)
+            for j in all_js_any:
+                if (j["id"], j["model"], j["sample"], cap_of(j)) == k:
+                    vs[j["judge"]].append(j["verdict"])
+            pv = ", ".join(vs.get(primary, [])) or "-"
+            others = ", ".join(", ".join(v) for g, v in vs.items() if g != primary) or "-"
+            lines.append(f"| {s['id']} | {s['model']} | {cap_of(s) // 1000}k | {s['status']} | "
+                         f"{s.get('output_tokens', 0):,} | {pv} | {others} | "
+                         f"${s.get('cost_usd') or 0:.2f} |")
+
     text = "\n".join(lines) + "\n"
     REPORT.parent.mkdir(parents=True, exist_ok=True)
     REPORT.write_text(text, encoding="utf-8")
@@ -367,6 +491,9 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("solve")
     s.add_argument("--models", default="claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5")
     s.add_argument("--samples", type=int, default=1)
+    s.add_argument("--retry-truncated", action="store_true",
+                   help="solve again, under the current --max-tokens, the answers that were "
+                        "truncated under a smaller cap (reported in their own section)")
     j = sub.add_parser("judge")
     j.add_argument("--judge", default="claude-opus-5-5")
     j.add_argument("--repeats", type=int, default=2)
@@ -385,7 +512,7 @@ def main(argv: list[str] | None = None) -> int:
     _load_dotenv()
     if a.cmd == "solve":
         asyncio.run(solve(a.models.split(","), a.samples, a.effort, a.max_tokens,
-                          a.concurrency, a.max_cost))
+                          a.concurrency, a.max_cost, a.retry_truncated))
     else:
         asyncio.run(judge(a.judge, a.repeats, a.effort, a.max_tokens,
                           a.concurrency, a.max_cost,
